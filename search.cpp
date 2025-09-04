@@ -65,16 +65,243 @@ Solution solve_problem(ProblemInstance& prob, const std::string& alg)
     /* default */
     return local_search(prob, tl);
 }
+struct DeliveryOption {
+    int heli_id;
+    int village_id;
+    double value_per_cost;
+    double distance;
+    int meals_needed;
+    int other_needed;
+};
 
-
+struct DeliveryOptionCompare {
+    bool operator()(const DeliveryOption& a, const DeliveryOption& b) const {
+        return a.value_per_cost < b.value_per_cost;
+    }
+};
 // Greedy baseline algorithm
-Solution greedy_baseline(ProblemInstance& prob)
-{
-    for (auto& v: prob.villages)   v.reset_deliveries();
-    for (auto& h: prob.helicopters)h.reset();
-
-    HelicopterFleet fleet(prob);
-    return fleet.create_coordinated_solution();
+Solution greedy_baseline(ProblemInstance& prob) {
+    Solution solution;
+    
+    // Reset all states
+    for (auto& v: prob.villages) v.reset_deliveries();
+    for (auto& h: prob.helicopters) h.reset();
+    
+    std::priority_queue<DeliveryOption, std::vector<DeliveryOption>, DeliveryOptionCompare> options;
+    
+    // Generate all possible delivery options
+    for (auto& heli : prob.helicopters) {
+        const City& home = prob.get_city(heli.home_city_id);
+        
+        for (int v_id = 0; v_id < prob.villages.size(); ++v_id) {
+            Village& village = prob.villages[v_id];
+            if (village.is_fully_served()) continue;
+            
+            double dist = home.distance_to(village) * 2;
+            if (dist > heli.distance_capacity) continue;
+            
+            // Calculate potential value (use perishable food value)
+            int meals_needed = village.get_meals_still_needed();
+            int other_needed = village.get_other_supplies_still_needed();
+            double potential_value = meals_needed * Package::perishable_value * 1.2 + 
+                       other_needed * Package::other_value;
+            
+            // Calculate cost
+            double trip_cost = heli.fixed_cost + heli.alpha * dist;
+            
+            // EXTREMELY GREEDY: Reduce cost penalty to make distant villages more attractive
+            double ratio = potential_value / (trip_cost * 0.8);
+            
+            options.push({heli.id, v_id, ratio, dist, meals_needed, other_needed});
+        }
+    }
+    
+    // Process options greedily
+    while (!options.empty()) {
+        DeliveryOption best = options.top();
+        options.pop();
+        
+        Helicopter& heli = prob.get_helicopter(best.heli_id);
+        Village& village = prob.villages[best.village_id];
+        
+        // EXTREMELY GREEDY: Use 99% of max distance
+        if (village.is_fully_served() || 
+            (heli.total_distance_used + best.distance > prob.max_distance * 0.99)) {
+            continue;
+        }
+        
+        // Create a trip that picks up multiple villages if possible
+        Trip trip(heli.id);
+        trip.fixed_cost = heli.fixed_cost;
+        trip.alpha = heli.alpha;
+        
+        const City& home = prob.get_city(heli.home_city_id);
+        std::vector<int> route;
+        double total_distance = 0;
+        double remaining_capacity = heli.weight_capacity;
+        
+        // Start with the best village
+        route.push_back(best.village_id);
+        Location current = village;
+        total_distance = home.distance_to(village);
+        
+        // Try to add nearby villages to the same trip
+        std::vector<std::pair<double, int>> nearby_villages;
+        for (int v_id = 0; v_id < prob.villages.size(); ++v_id) {
+            if (v_id != best.village_id && !prob.villages[v_id].is_fully_served()) {
+                double dist = current.distance_to(prob.villages[v_id]);
+                nearby_villages.push_back({dist, v_id});
+            }
+        }
+        
+        // Sort by distance
+        std::sort(nearby_villages.begin(), nearby_villages.end());
+        
+        // Add nearby villages if feasible - EXTREMELY GREEDY: use 98% capacity and allow 7 villages
+        for (auto& [dist, v_id] : nearby_villages) {
+            Village& next_village = prob.villages[v_id];
+            double extra_distance = dist + next_village.distance_to(home) - current.distance_to(home);
+            
+            if (total_distance + extra_distance <= heli.distance_capacity * 0.98 &&
+                route.size() < 7) {
+                route.push_back(v_id);
+                total_distance += extra_distance;
+                current = next_village;
+            }
+        }
+        
+        // EXTREMELY GREEDY: Try to add one more village even if slightly less efficient
+        if (route.size() < 7) {
+            for (auto& [dist, v_id] : nearby_villages) {
+                if (std::find(route.begin(), route.end(), v_id) == route.end()) {
+                    Village& next_village = prob.villages[v_id];
+                    double extra_distance = current.distance_to(next_village) + 
+                                          next_village.distance_to(home) - current.distance_to(home);
+                    
+                    if (total_distance + extra_distance <= heli.distance_capacity * 0.99) {
+                        // Check if we have enough capacity for this village's needs
+                        int meals_needed = next_village.get_meals_still_needed();
+                        int other_needed = next_village.get_other_supplies_still_needed();
+                        
+                        // Estimate weight needed
+                        double weight_needed = std::min(meals_needed * Package::perishable_weight,
+                                                      meals_needed * Package::dry_weight) +
+                                             other_needed * Package::other_weight;
+                        
+                        if (weight_needed <= remaining_capacity * 0.3) {  // At least 30% capacity
+                            route.push_back(v_id);
+                            total_distance += extra_distance;
+                            current = next_village;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        
+        // Complete the route
+        total_distance += current.distance_to(home);
+        
+        // Calculate total needs for all villages in route
+        PackageAllocation total_needs{0, 0, 0};
+        for (int v_id : route) {
+            Village& v = prob.villages[v_id];
+            total_needs.perishable_count += v.get_meals_still_needed();
+            total_needs.other_count += v.get_other_supplies_still_needed();
+        }
+        
+        // Allocate packages (ALWAYS prefer perishable)
+        PackageAllocation alloc = allocate_packages_for_trip(total_needs, heli.weight_capacity);
+        
+        trip.dry_packets = alloc.dry_count;
+        trip.perishable_packets = alloc.perishable_count;
+        trip.other_packets = alloc.other_count;
+        trip.distance_traveled = total_distance;
+        
+        // Distribute packages among villages in route
+        PackageAllocation remaining = alloc;
+        for (int v_id : route) {
+            Village& v = prob.villages[v_id];
+            Delivery del;
+            del.village_id = v.id;
+            
+            // Deliver other supplies
+            del.other_delivered = std::min(remaining.other_count, 
+                                         v.get_other_supplies_still_needed());
+            remaining.other_count -= del.other_delivered;
+            
+            // Deliver meals (perishable first)
+            int meals_needed = v.get_meals_still_needed();
+            del.perishable_delivered = std::min(remaining.perishable_count, meals_needed);
+            remaining.perishable_count -= del.perishable_delivered;
+            meals_needed -= del.perishable_delivered;
+            
+            del.dry_delivered = std::min(remaining.dry_count, meals_needed);
+            remaining.dry_count -= del.dry_delivered;
+            
+            trip.add_delivery(v.id, del.dry_delivered, del.perishable_delivered, del.other_delivered);
+            v.deliver_packages(del.dry_delivered, del.perishable_delivered, del.other_delivered);
+        }
+        
+        // Add trip to solution
+        solution.add_trip(heli.id, trip);
+        heli.add_trip_distance(total_distance);
+        
+        // Regenerate options for remaining unserved villages
+        std::priority_queue<DeliveryOption, std::vector<DeliveryOption>, DeliveryOptionCompare> new_options;
+        while (!options.empty()) {
+            DeliveryOption opt = options.top();
+            options.pop();
+            
+            Village& v = prob.villages[opt.village_id];
+            if (!v.is_fully_served()) {
+                // Update the option with new values
+                opt.meals_needed = v.get_meals_still_needed();
+                opt.other_needed = v.get_other_supplies_still_needed();
+                double new_value = opt.meals_needed * Package::perishable_value + 
+                                 opt.other_needed * Package::other_value;
+                Helicopter& h = prob.get_helicopter(opt.heli_id);
+                double cost = h.fixed_cost + h.alpha * opt.distance;
+                
+                // EXTREMELY GREEDY: Even more aggressive ratio
+                opt.value_per_cost = new_value / (cost * 0.7);
+                
+                if (new_value > 0 && h.can_make_trip(opt.distance, prob.max_distance)) {
+                    new_options.push(opt);
+                }
+            }
+        }
+        
+        // EXTREMELY GREEDY: Also add back any helicopters that still have significant capacity
+        for (auto& h : prob.helicopters) {
+            if (h.get_remaining_distance(prob.max_distance) > h.distance_capacity * 0.5) {
+                const City& h_home = prob.get_city(h.home_city_id);
+                for (int v_id = 0; v_id < prob.villages.size(); ++v_id) {
+                    Village& v = prob.villages[v_id];
+                    if (!v.is_fully_served()) {
+                        double dist = h_home.distance_to(v) * 2;
+                        if (dist <= h.distance_capacity && h.can_make_trip(dist, prob.max_distance)) {
+                            int meals_needed = v.get_meals_still_needed();
+                            int other_needed = v.get_other_supplies_still_needed();
+                            double potential_value = meals_needed * Package::perishable_value + 
+                                                   other_needed * Package::other_value;
+                            double trip_cost = h.fixed_cost + h.alpha * dist;
+                            double ratio = potential_value / (trip_cost * 0.7);
+                            
+                            if (ratio > 0.1) {  // Even low-value trips are acceptable
+                                new_options.push({h.id, v_id, ratio, dist, meals_needed, other_needed});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        options = std::move(new_options);
+    }
+    
+    solution.calculate_objective(prob.villages);
+    return solution;
 }
 
 
@@ -250,100 +477,109 @@ PackageAllocation allocate_packages_for_trip(const PackageAllocation& needs,
                                              double weight_cap)
 {
     PackageAllocation alloc{0, 0, 0};
-
-    long meals_needed = needs.perishable_count; // total meals still needed
+    
+    // EXTREMELY GREEDY: Try different combinations and pick the one with highest value
+    double best_value = 0;
+    PackageAllocation best_alloc{0, 0, 0};
+    
+    long meals_needed = needs.perishable_count;
     long other_needed = needs.other_count;
-
-    /* other first */
-    long can_other = static_cast<long>(std::floor(weight_cap / Package::other_weight));
-    alloc.other_count = std::min<long>(other_needed, can_other);
-    double rem_w = weight_cap - alloc.other_count * Package::other_weight;
-
-    const double rho_d = Package::dry_value / Package::dry_weight;
-    const double rho_p = Package::perishable_value / Package::perishable_weight;
-    bool prefer_dry = rho_d >= rho_p;
-
-    if (prefer_dry) {
-        // Take dry packets first
-        long max_dry = static_cast<long>(std::floor(rem_w / Package::dry_weight));
-        long take_dry = std::min<long>(meals_needed, max_dry);
-        alloc.dry_count = take_dry;
-        rem_w -= take_dry * Package::dry_weight;
-        meals_needed -= take_dry;
-
-        // Then take perishable packets
-        if (meals_needed > 0 && rem_w > 0) {
-            long max_perishable = static_cast<long>(std::floor(rem_w / Package::perishable_weight));
-            long take_perishable = std::min<long>(meals_needed, max_perishable);
-            alloc.perishable_count = take_perishable;
-            rem_w -= take_perishable * Package::perishable_weight;
-            meals_needed -= take_perishable;
+    
+    // Strategy 1: All perishable
+    {
+        PackageAllocation temp{0, 0, 0};
+        double weight = 0;
+        
+        // Fit as many perishable meals as possible
+        long max_perishable = static_cast<long>(std::floor(weight_cap / Package::perishable_weight));
+        temp.perishable_count = std::min<long>(meals_needed, max_perishable);
+        weight += temp.perishable_count * Package::perishable_weight;
+        
+        // Add other supplies if space
+        if (weight < weight_cap && other_needed > 0) {
+            long max_other = static_cast<long>(std::floor((weight_cap - weight) / Package::other_weight));
+            temp.other_count = std::min<long>(other_needed, max_other);
+            weight += temp.other_count * Package::other_weight;
         }
-    } else {
-        // Take perishable packets first
-        long max_perishable = static_cast<long>(std::floor(rem_w / Package::perishable_weight));
-        long take_perishable = std::min<long>(meals_needed, max_perishable);
-        alloc.perishable_count = take_perishable;
-        rem_w -= take_perishable * Package::perishable_weight;
-        meals_needed -= take_perishable;
-
-        // Then take dry packets
-        if (meals_needed > 0 && rem_w > 0) {
-            long max_dry = static_cast<long>(std::floor(rem_w / Package::dry_weight));
-            long take_dry = std::min<long>(meals_needed, max_dry);
-            alloc.dry_count = take_dry;
-            rem_w -= take_dry * Package::dry_weight;
-            meals_needed -= take_dry;
+        
+        double value = temp.perishable_count * Package::perishable_value + 
+                      temp.other_count * Package::other_value;
+        
+        if (value > best_value) {
+            best_value = value;
+            best_alloc = temp;
         }
     }
-    return alloc;
-}
-std::vector<int> plan_greedy_route(const Helicopter& helicopter, 
-                                  const City& home_city,
-                                  const std::vector<Village>& villages,
-                                  const PackageAllocation& packages) {
-    std::vector<int> route;
-    std::vector<bool> visited(villages.size(), false);
-    Location current = home_city;
-    double trip_distance = 0.0;
     
-    while (true) {
-        int best_village = -1;
-        double best_score = -std::numeric_limits<double>::infinity();
+    // Strategy 2: All dry
+    {
+        PackageAllocation temp{0, 0, 0};
+        double weight = 0;
         
-        for (size_t i = 0; i < villages.size(); ++i) {
-            if (visited[i] || villages[i].is_fully_served()) continue;
+        // Fit as many dry meals as possible
+        long max_dry = static_cast<long>(std::floor(weight_cap / Package::dry_weight));
+        temp.dry_count = std::min<long>(meals_needed, max_dry);
+        weight += temp.dry_count * Package::dry_weight;
+        
+        // Add other supplies if space
+        if (weight < weight_cap && other_needed > 0) {
+            long max_other = static_cast<long>(std::floor((weight_cap - weight) / Package::other_weight));
+            temp.other_count = std::min<long>(other_needed, max_other);
+            weight += temp.other_count * Package::other_weight;
+        }
+        
+        double value = temp.dry_count * Package::dry_value + 
+                      temp.other_count * Package::other_value;
+        
+        if (value > best_value) {
+            best_value = value;
+            best_alloc = temp;
+        }
+    }
+    
+    // Strategy 3: Mixed approach - prioritize by value density but consider total value
+    {
+        PackageAllocation temp{0, 0, 0};
+        double weight = 0;
+        
+        // First allocate other supplies (usually good value/weight)
+        if (other_needed > 0) {
+            long max_other = static_cast<long>(std::floor(weight_cap / Package::other_weight));
+            temp.other_count = std::min<long>(other_needed, max_other);
+            weight += temp.other_count * Package::other_weight;
+        }
+        
+        // Then allocate meals based on which type gives more value
+        double remaining_weight = weight_cap - weight;
+        if (remaining_weight > 0 && meals_needed > 0) {
+            // Try perishable first
+            long max_perishable = static_cast<long>(std::floor(remaining_weight / Package::perishable_weight));
+            long perishable_to_take = std::min<long>(meals_needed, max_perishable);
             
-            double dist_to_village = current.distance_to(villages[i]);
-            double dist_to_home = villages[i].distance_to(home_city);
+            // Try dry
+            long max_dry = static_cast<long>(std::floor(remaining_weight / Package::dry_weight));
+            long dry_to_take = std::min<long>(meals_needed, max_dry);
             
-            // Check if we can visit and return home
-            if (trip_distance + dist_to_village + dist_to_home > helicopter.distance_capacity) {
-                continue;
-            }
-            
-            // Calculate score (need vs distance)
-            double need_score = villages[i].get_meals_still_needed() * 2.0 + 
-                              villages[i].get_other_supplies_still_needed();
-            double score = need_score / (dist_to_village + 1.0);
-            
-            if (score > best_score) {
-                best_score = score;
-                best_village = i;
+            // Choose based on total value
+            if (perishable_to_take * Package::perishable_value >= dry_to_take * Package::dry_value) {
+                temp.perishable_count = perishable_to_take;
+            } else {
+                temp.dry_count = dry_to_take;
             }
         }
         
-        if (best_village == -1) break;
+        double value = temp.dry_count * Package::dry_value + 
+                      temp.perishable_count * Package::perishable_value + 
+                      temp.other_count * Package::other_value;
         
-        route.push_back(best_village);
-        visited[best_village] = true;
-        trip_distance += current.distance_to(villages[best_village]);
-        current = villages[best_village];
+        if (value > best_value) {
+            best_value = value;
+            best_alloc = temp;
+        }
     }
     
-    return route;
+    return best_alloc;
 }
-
 Delivery calculate_delivery(Village& village, const PackageAllocation& available) {
     Delivery delivery;
     delivery.village_id = village.id;

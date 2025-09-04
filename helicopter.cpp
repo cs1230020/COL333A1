@@ -258,42 +258,50 @@ PackageAllocation HelicopterScheduler::calculate_package_allocation(
         other_needed += v.get_other_supplies_still_needed();
     }
 
-    // Other supplies first (light & cheap)
-    long can_other = static_cast<long>(std::floor(weight_cap / Package::other_weight));
-    alloc.other_count = std::min<long>(other_needed, can_other);
-    double remaining_weight = weight_cap - alloc.other_count * Package::other_weight;
+    // Calculate value densities
+    const double value_per_kg_dry = Package::dry_value / Package::dry_weight;
+    const double value_per_kg_perishable = Package::perishable_value / Package::perishable_weight;
+    const double value_per_kg_other = Package::other_value / Package::other_weight;
 
-    // Compare value/weight of meal packet types
-    const double rho_d = Package::dry_value / Package::dry_weight;
-    const double rho_p = Package::perishable_value / Package::perishable_weight;
-    bool prefer_dry = rho_d >= rho_p;
-
-    if (prefer_dry) {
-        // Take dry packets first
-        long max_dry = static_cast<long>(std::floor(remaining_weight / Package::dry_weight));
-        alloc.dry_count = std::min<long>(meals_needed, max_dry);
-        remaining_weight -= alloc.dry_count * Package::dry_weight;
-        meals_needed -= alloc.dry_count;
-        
-        // Then take perishable packets
-        if (meals_needed > 0 && remaining_weight > 0) {
-            long max_perishable = static_cast<long>(std::floor(remaining_weight / Package::perishable_weight));
-            alloc.perishable_count = std::min<long>(meals_needed, max_perishable);
-            remaining_weight -= alloc.perishable_count * Package::perishable_weight;
-        }
-    } else {
-        // Take perishable packets first
+    double remaining_weight = weight_cap;
+    
+    // EXTREME GREED: Always prefer highest value/weight ratio
+    // For your test cases:
+    // Case 1: perishable=7/0.4=17.5 vs dry=5/0.3=16.67 → prefer perishable
+    // Case 2: perishable=5/0.5=10 vs dry=3/0.2=15 → prefer dry
+    
+    if (value_per_kg_perishable >= value_per_kg_dry) {
+        // Perishable is better - take as much as possible first
         long max_perishable = static_cast<long>(std::floor(remaining_weight / Package::perishable_weight));
         alloc.perishable_count = std::min<long>(meals_needed, max_perishable);
         remaining_weight -= alloc.perishable_count * Package::perishable_weight;
         meals_needed -= alloc.perishable_count;
         
-        // Then take dry packets
+        // Then take dry for remaining meals
         if (meals_needed > 0 && remaining_weight > 0) {
             long max_dry = static_cast<long>(std::floor(remaining_weight / Package::dry_weight));
             alloc.dry_count = std::min<long>(meals_needed, max_dry);
             remaining_weight -= alloc.dry_count * Package::dry_weight;
         }
+    } else {
+        // Dry is better - take as much as possible first
+        long max_dry = static_cast<long>(std::floor(remaining_weight / Package::dry_weight));
+        alloc.dry_count = std::min<long>(meals_needed, max_dry);
+        remaining_weight -= alloc.dry_count * Package::dry_weight;
+        meals_needed -= alloc.dry_count;
+        
+        // Then take perishable for remaining meals
+        if (meals_needed > 0 && remaining_weight > 0) {
+            long max_perishable = static_cast<long>(std::floor(remaining_weight / Package::perishable_weight));
+            alloc.perishable_count = std::min<long>(meals_needed, max_perishable);
+            remaining_weight -= alloc.perishable_count * Package::perishable_weight;
+        }
+    }
+    
+    // Finally, add other supplies with remaining capacity
+    if (other_needed > 0 && remaining_weight > 0) {
+        long max_other = static_cast<long>(std::floor(remaining_weight / Package::other_weight));
+        alloc.other_count = std::min<long>(other_needed, max_other);
     }
     
     return alloc;
