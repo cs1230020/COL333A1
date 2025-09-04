@@ -65,7 +65,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     
-    solution.write_to_file(outfile);
+    solution.write_to_file(outfile, problem.helicopters.size());
     outfile.close();
     
     std::cout << "Done!" << std::endl;

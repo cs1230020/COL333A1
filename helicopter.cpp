@@ -4,12 +4,12 @@
 #include <cmath>
 #include <numeric>
 
+
 // Define SearchConfig structure
 struct SearchConfig {
-    // Add any search configuration parameters you need
-    int max_iterations = 100;
-    double improvement_threshold = 0.001;
-    bool use_local_search = true;
+    int    max_iterations         = 100;
+    double improvement_threshold  = 0.001;
+    bool   use_local_search       = true;
 };
 
 // Global configuration
@@ -21,62 +21,48 @@ Helicopter::Helicopter(int id, int home_city, double wcap, double dcap, double F
     : id(id), home_city_id(home_city), weight_capacity(wcap), 
       distance_capacity(dcap), fixed_cost(F), alpha(alpha), total_distance_used(0.0) {}
 
-bool Helicopter::can_make_trip(double trip_distance, double max_total_distance) const {
+bool Helicopter::can_make_trip(double trip_distance,
+                               double max_total_distance) const {
     return (total_distance_used + trip_distance <= max_total_distance) &&
            (trip_distance <= distance_capacity);
 }
 
-void Helicopter::add_trip_distance(double distance) {
-    total_distance_used += distance;
+void   Helicopter::add_trip_distance(double d)     { total_distance_used += d; }
+double Helicopter::get_remaining_distance(double m) const {
+    return m - total_distance_used;
 }
-
-double Helicopter::get_remaining_distance(double max_total_distance) const {
-    return max_total_distance - total_distance_used;
-}
-
-void Helicopter::reset() {
-    total_distance_used = 0.0;
-}
+void   Helicopter::reset()                         { total_distance_used = 0.0; }
 
 // HelicopterScheduler implementation
-HelicopterScheduler::HelicopterScheduler(ProblemInstance& problem) 
-    : problem(problem) {}
+HelicopterScheduler::HelicopterScheduler(ProblemInstance& p) : problem(p) {}
 
-std::vector<Trip> HelicopterScheduler::schedule_helicopter(int helicopter_id) {
+std::vector<Trip> HelicopterScheduler::schedule_helicopter(int heli_id)
+{
     std::vector<Trip> trips;
-    Helicopter& helicopter = problem.get_helicopter(helicopter_id);
-    const City& home_city = problem.get_city(helicopter.home_city_id);
-    
-    // Reset helicopter distance
-    helicopter.reset();
-    
-    // Keep creating trips while helicopter has capacity
-    while (helicopter.get_remaining_distance(problem.max_distance) > helicopter.distance_capacity * 0.3) {
-        Trip trip = create_optimal_trip(helicopter, home_city);
-        
-        if (trip.deliveries.empty()) {
-            break; // No more viable trips
-        }
-        
-        // Check if helicopter can make this trip
-        if (!helicopter.can_make_trip(trip.distance_traveled, problem.max_distance)) {
-            break;
-        }
-        
-        helicopter.add_trip_distance(trip.distance_traveled);
-        trips.push_back(trip);
-        
-        // Update village states
-        for (const auto& delivery : trip.deliveries) {
-            Village& village = problem.get_village(delivery.village_id);
-            village.deliver_packages(delivery.dry_delivered, 
-                                   delivery.perishable_delivered,
-                                   delivery.other_delivered);
+    Helicopter& heli = problem.get_helicopter(heli_id);
+    const City& home = problem.get_city(heli.home_city_id);
+    heli.reset();
+
+    while (heli.get_remaining_distance(problem.max_distance) >
+           0.3 * heli.distance_capacity)
+    {
+        Trip t = create_optimal_trip(heli, home);
+        if (t.deliveries.empty()) break;
+        if (!heli.can_make_trip(t.distance_traveled, problem.max_distance)) break;
+
+        heli.add_trip_distance(t.distance_traveled);
+        trips.push_back(t);
+
+        for (const auto& d : t.deliveries) {
+            Village& v = problem.get_village(d.village_id);
+            v.deliver_packages(d.dry_delivered,
+                               d.perishable_delivered,
+                               d.other_delivered);
         }
     }
-    
     return trips;
 }
+
 
 Trip HelicopterScheduler::create_optimal_trip(const Helicopter& helicopter, const City& home_city) {
     Trip trip(helicopter.id);
@@ -255,46 +241,63 @@ void HelicopterScheduler::improve_route_2opt(std::vector<int>& route, const City
     }
 }
 
+// ---------------------------------------------------------------------------
+//  NEW  value–density based allocator
+// ---------------------------------------------------------------------------
 PackageAllocation HelicopterScheduler::calculate_package_allocation(
-    const std::vector<int>& route, double weight_capacity) {
-    
-    PackageAllocation allocation;
-    allocation.dry_count = 0;
-    allocation.perishable_count = 0;
-    allocation.other_count = 0;
-    
-    // Calculate total needs for villages in route
-    int total_meals_needed = 0;
-    int total_other_needed = 0;
-    
-    for (int village_idx : route) {
-        const Village& village = problem.villages[village_idx];
-        total_meals_needed += village.get_meals_still_needed();
-        total_other_needed += village.get_other_supplies_still_needed();
-    }
-    
-    double remaining_weight = weight_capacity;
-    
-    // First allocate other supplies (lightest)
-    int other_possible = static_cast<int>(remaining_weight / Package::other_weight);
-    allocation.other_count = std::min(other_possible, total_other_needed);
-    remaining_weight -= allocation.other_count * Package::other_weight;
-    
-    // Then allocate perishable food (higher value)
-    int perishable_possible = static_cast<int>(remaining_weight / Package::perishable_weight);
-    allocation.perishable_count = std::min(perishable_possible, total_meals_needed);
-    remaining_weight -= allocation.perishable_count * Package::perishable_weight;
-    
-    // Fill remaining with dry food if needed
-    int meals_still_needed = total_meals_needed - allocation.perishable_count;
-    if (meals_still_needed > 0) {
-        int dry_possible = static_cast<int>(remaining_weight / Package::dry_weight);
-        allocation.dry_count = std::min(dry_possible, meals_still_needed);
-    }
-    
-    return allocation;
-}
+        const std::vector<int>& route, double weight_cap)
+{
+    PackageAllocation alloc{0, 0, 0};
 
+    // Aggregate needs on this route
+    long meals_needed = 0;
+    long other_needed = 0;
+    for (int vid : route) {
+        const Village& v = problem.villages[vid];
+        meals_needed += v.get_meals_still_needed();
+        other_needed += v.get_other_supplies_still_needed();
+    }
+
+    // Other supplies first (light & cheap)
+    long can_other = static_cast<long>(std::floor(weight_cap / Package::other_weight));
+    alloc.other_count = std::min<long>(other_needed, can_other);
+    double remaining_weight = weight_cap - alloc.other_count * Package::other_weight;
+
+    // Compare value/weight of meal packet types
+    const double rho_d = Package::dry_value / Package::dry_weight;
+    const double rho_p = Package::perishable_value / Package::perishable_weight;
+    bool prefer_dry = rho_d >= rho_p;
+
+    if (prefer_dry) {
+        // Take dry packets first
+        long max_dry = static_cast<long>(std::floor(remaining_weight / Package::dry_weight));
+        alloc.dry_count = std::min<long>(meals_needed, max_dry);
+        remaining_weight -= alloc.dry_count * Package::dry_weight;
+        meals_needed -= alloc.dry_count;
+        
+        // Then take perishable packets
+        if (meals_needed > 0 && remaining_weight > 0) {
+            long max_perishable = static_cast<long>(std::floor(remaining_weight / Package::perishable_weight));
+            alloc.perishable_count = std::min<long>(meals_needed, max_perishable);
+            remaining_weight -= alloc.perishable_count * Package::perishable_weight;
+        }
+    } else {
+        // Take perishable packets first
+        long max_perishable = static_cast<long>(std::floor(remaining_weight / Package::perishable_weight));
+        alloc.perishable_count = std::min<long>(meals_needed, max_perishable);
+        remaining_weight -= alloc.perishable_count * Package::perishable_weight;
+        meals_needed -= alloc.perishable_count;
+        
+        // Then take dry packets
+        if (meals_needed > 0 && remaining_weight > 0) {
+            long max_dry = static_cast<long>(std::floor(remaining_weight / Package::dry_weight));
+            alloc.dry_count = std::min<long>(meals_needed, max_dry);
+            remaining_weight -= alloc.dry_count * Package::dry_weight;
+        }
+    }
+    
+    return alloc;
+}
 void HelicopterScheduler::distribute_packages_along_route(Trip& trip,
                                                         const std::vector<int>& route,
                                                         const PackageAllocation& allocation) {

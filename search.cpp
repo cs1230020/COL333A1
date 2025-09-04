@@ -1,259 +1,120 @@
 #include "search.h"
+#include "helicopter.h"      // fleet-level greedy scheduler
 #include <algorithm>
-#include <random>
-#include <queue>
-#include <limits>
 #include <chrono>
 #include <cmath>
+#include <limits>
+#include <numeric>
+#include <queue>
+#include <random>
 #include <set>
-
+AlgoSearchConfig g_algo_search_config;
 // Initialize static members
-double Package::dry_weight = 0.0;
-double Package::dry_value = 0.0;
+double Package::dry_weight        = 0.0;
+double Package::dry_value         = 0.0;
 double Package::perishable_weight = 0.0;
-double Package::perishable_value = 0.0;
-double Package::other_weight = 0.0;
-double Package::other_value = 0.0;
+double Package::perishable_value  = 0.0;
+double Package::other_weight      = 0.0;
+double Package::other_value       = 0.0;
 
 
 
 // ProblemInstance implementation
-bool ProblemInstance::read_from_file(const std::string& filename) {
-    std::ifstream infile(filename);
-    if (!infile.is_open()) return false;
-    
-    // Read time limit
-    infile >> time_limit_minutes;
-    
-    // Read DMax
-    infile >> max_distance;
-    
-    // Read package specifications
-    infile >> Package::dry_weight >> Package::dry_value
-           >> Package::perishable_weight >> Package::perishable_value
-           >> Package::other_weight >> Package::other_value;
-    
-    // Read cities
-    int num_cities;
-    infile >> num_cities;
-    cities.clear();
-    for (int i = 0; i < num_cities; ++i) {
-        double x, y;
-        infile >> x >> y;
-        cities.emplace_back(i + 1, x, y);
+bool ProblemInstance::read_from_file(const std::string& file)
+{
+    std::ifstream in(file);
+    if (!in) return false;
+
+    in >> time_limit_minutes;
+    in >> max_distance;
+
+    in >> Package::dry_weight        >> Package::dry_value
+       >> Package::perishable_weight >> Package::perishable_value
+       >> Package::other_weight      >> Package::other_value;
+
+    /* cities */
+    int nC;  in >> nC;  cities.clear();
+    for (int i=0;i<nC;++i){ double x,y; in>>x>>y; cities.emplace_back(i+1,x,y); }
+
+    /* villages */
+    int nV;  in >> nV;  villages.clear();
+    for (int i=0;i<nV;++i){ double x,y; int s; in>>x>>y>>s;
+        villages.emplace_back(i+1,x,y,s); }
+
+    /* helicopters */
+    int nH;  in >> nH;  helicopters.clear();
+    for (int i=0;i<nH;++i){
+        int home; double w,d,F,a;
+        in>>home>>w>>d>>F>>a;
+        helicopters.emplace_back(i+1,home,w,d,F,a);
     }
-    
-    // Read villages
-    int num_villages;
-    infile >> num_villages;
-    villages.clear();
-    for (int i = 0; i < num_villages; ++i) {
-        double x, y;
-        int stranded;
-        infile >> x >> y >> stranded;
-        villages.emplace_back(i + 1, x, y, stranded);
-    }
-    
-    // Read helicopters
-    int num_helicopters;
-    infile >> num_helicopters;
-    helicopters.clear();
-    for (int i = 0; i < num_helicopters; ++i) {
-        int home_city;
-        double wcap, dcap, F, alpha;
-        infile >> home_city >> wcap >> dcap >> F >> alpha;
-        helicopters.emplace_back(i + 1, home_city, wcap, dcap, F, alpha);
-    }
-    
-    infile.close();
     return true;
 }
 
+
 // Main search function that selects algorithm
-Solution solve_problem(ProblemInstance& problem, const std::string& algorithm) {
-    double time_limit_seconds = problem.time_limit_minutes * 60.0;
-    
-    if (algorithm == "greedy") {
-        return greedy_baseline(problem);
-    } else if (algorithm == "local_search") {
-        return local_search(problem, time_limit_seconds);
-    } else if (algorithm == "astar") {
-        return a_star_search(problem, time_limit_seconds);
-    } else if (algorithm == "branch_bound") {
-        return branch_and_bound(problem, time_limit_seconds);
-    } else {
-        // Default to local search
-        return local_search(problem, time_limit_seconds);
-    }
+Solution solve_problem(ProblemInstance& prob, const std::string& alg)
+{
+    const double tl = prob.time_limit_minutes*60.0;
+
+    if (alg=="greedy")        return greedy_baseline(prob);
+    if (alg=="local_search")  return local_search(prob, tl);
+    if (alg=="astar")         return a_star_search(prob, tl);
+    if (alg=="branch_bound")  return branch_and_bound(prob, tl);
+
+    /* default */
+    return local_search(prob, tl);
 }
+
 
 // Greedy baseline algorithm
-Solution greedy_baseline(ProblemInstance& problem) {
-    Solution solution;
-    
-    // Reset all helicopters
-    for (auto& helicopter : problem.helicopters) {
-        helicopter.reset();
-    }
-    
-    // Process each helicopter
-    for (auto& helicopter : problem.helicopters) {
-        while (helicopter.get_remaining_distance(problem.max_distance) > 0) {
-            Trip trip(helicopter.id);
-            trip.fixed_cost = helicopter.fixed_cost;
-            trip.alpha = helicopter.alpha;
-            
-            const City& home_city = problem.get_city(helicopter.home_city_id);
-            
-            // Calculate total needs
-            PackageAllocation total_needs = calculate_total_needs(problem.villages);
-            
-            if (total_needs.dry_count + total_needs.perishable_count + 
-                total_needs.other_count == 0) {
-                break; // All villages served
-            }
-            
-            // Allocate packages for this trip
-            PackageAllocation pickup = allocate_packages_for_trip(
-                total_needs, helicopter.weight_capacity
-            );
-            
-            if (pickup.get_weight() == 0) break;
-            
-            trip.dry_packets = pickup.dry_count;
-            trip.perishable_packets = pickup.perishable_count;
-            trip.other_packets = pickup.other_count;
-            
-            // Plan route using nearest neighbor
-            std::vector<int> route = plan_greedy_route(
-                helicopter, home_city, problem.villages, pickup
-            );
-            
-            if (route.empty()) break;
-            
-            // Simulate deliveries along route
-            Location current = home_city;
-            double trip_distance = 0.0;
-            PackageAllocation remaining = pickup;
-            
-            for (int village_idx : route) {
-                Village& village = problem.villages[village_idx];
-                
-                double dist = current.distance_to(village);
-                trip_distance += dist;
-                current = village;
-                
-                // Deliver packages
-                Delivery delivery = calculate_delivery(village, remaining);
-                trip.add_delivery(village.id, delivery.dry_delivered,
-                                delivery.perishable_delivered,
-                                delivery.other_delivered);
-                
-                // Update remaining packages
-                remaining.dry_count -= delivery.dry_delivered;
-                remaining.perishable_count -= delivery.perishable_delivered;
-                remaining.other_count -= delivery.other_delivered;
-                
-                // Update village state
-                village.deliver_packages(delivery.dry_delivered,
-                                       delivery.perishable_delivered,
-                                       delivery.other_delivered);
-            }
-            
-            // Return to home
-            trip_distance += current.distance_to(home_city);
-            trip.distance_traveled = trip_distance;
-            
-            // Check if trip is valid
-            if (!helicopter.can_make_trip(trip_distance, problem.max_distance)) {
-                // Revert village deliveries
-                for (const auto& delivery : trip.deliveries) {
-                    Village& village = problem.get_village(delivery.village_id);
-                    village.deliver_packages(-delivery.dry_delivered,
-                                           -delivery.perishable_delivered,
-                                           -delivery.other_delivered);
-                }
-                break;
-            }
-            
-            helicopter.add_trip_distance(trip_distance);
-            solution.add_trip(helicopter.id, trip);
-        }
-    }
-    
-    solution.calculate_objective(problem.villages);
-    return solution;
+Solution greedy_baseline(ProblemInstance& prob)
+{
+    for (auto& v: prob.villages)   v.reset_deliveries();
+    for (auto& h: prob.helicopters)h.reset();
+
+    HelicopterFleet fleet(prob);
+    return fleet.create_coordinated_solution();
 }
 
+
 // Local search with simulated annealing
-// Line ~225: Comment out or remove unused iteration variable
-Solution local_search(ProblemInstance& problem, double time_limit_seconds) {
-    auto start_time = std::chrono::steady_clock::now();
-    
-    // Initialize with greedy solution
-    Solution current = greedy_baseline(problem);
-    Solution best = current;
-    
-    // Simulated annealing parameters
-    double temperature = 100.0;
-    double cooling_rate = 0.995;
-    double min_temperature = 0.1;
-    
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_real_distribution<> prob_dist(0.0, 1.0);
-    
-    // int iteration = 0;  // Remove this line
-    int no_improvement_count = 0;
-    
+Solution local_search(ProblemInstance& prob, double tl_seconds)
+{
+    auto t0 = std::chrono::steady_clock::now();
+
+    Solution best = greedy_baseline(prob);
+    Solution cur  = best;
+
+    double T   = 100.0;
+    const double Tmin = 0.1, alpha = 0.995;
+
+    std::mt19937 rng(std::random_device{}());
+    std::uniform_real_distribution<> U(0.0,1.0);
+
+    int stuck = 0;
+
     while (true) {
-        // Check time limit
-        auto current_time = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(current_time - start_time).count();
-        if (elapsed > time_limit_seconds * 0.9) break;
-        
-        // Generate neighbor
-        Solution neighbor = generate_neighbor(current, problem, gen);
-        
-        // Evaluate
-        double current_value = current.calculate_objective(problem.villages);
-        double neighbor_value = neighbor.calculate_objective(problem.villages);
-        
-        // Accept or reject
-        bool accept = false;
-        if (neighbor_value > current_value) {
-            accept = true;
-            no_improvement_count = 0;
+        double elapsed = std::chrono::duration<double>(
+              std::chrono::steady_clock::now()-t0).count();
+        if (elapsed > tl_seconds*0.9) break;
+
+        Solution nbr = generate_neighbor(cur, prob, rng);
+
+        double f_cur = cur .calculate_objective(prob.villages);
+        double f_nbr = nbr.calculate_objective(prob.villages);
+
+        if (f_nbr > f_cur || U(rng) < std::exp((f_nbr-f_cur)/T)) {
+            cur   = std::move(nbr);
+            stuck = 0;
+            if (f_nbr > best.calculate_objective(prob.villages)) best = cur;
         } else {
-            double delta = neighbor_value - current_value;
-            double probability = exp(delta / temperature);
-            if (prob_dist(gen) < probability) {
-                accept = true;
-            } else {
-                no_improvement_count++;
-            }
+            ++stuck;
         }
-        
-        if (accept) {
-            current = neighbor;
-            if (neighbor_value > best.calculate_objective(problem.villages)) {
-                best = neighbor;
-            }
-        }
-        
-        // Cool down
-        temperature = std::max(min_temperature, temperature * cooling_rate);
-        
-        // Restart if stuck
-        if (no_improvement_count > 1000) {
-            current = generate_random_solution(problem, gen);
-            temperature = 50.0;
-            no_improvement_count = 0;
-        }
-        
-        // iteration++;  // Remove this line
+        T = std::max(Tmin, T*alpha);
+
+        if (stuck>1000) { cur = generate_random_solution(prob,rng); T=50; stuck=0; }
     }
-    
     return best;
 }
 
@@ -386,31 +247,57 @@ PackageAllocation calculate_total_needs(const std::vector<Village>& villages) {
 }
 
 PackageAllocation allocate_packages_for_trip(const PackageAllocation& needs,
-                                            double weight_capacity) {
-    PackageAllocation allocation;
-    double remaining_weight = weight_capacity;
-    
-    // First allocate other supplies (lightest)
-    int other_possible = static_cast<int>(remaining_weight / Package::other_weight);
-    allocation.other_count = std::min(other_possible, needs.other_count);
-    remaining_weight -= allocation.other_count * Package::other_weight;
-    
-    // Then allocate perishable food (higher value)
-    int perishable_possible = static_cast<int>(remaining_weight / Package::perishable_weight);
-    allocation.perishable_count = std::min(perishable_possible, needs.perishable_count);
-    remaining_weight -= allocation.perishable_count * Package::perishable_weight;
-    
-    // Fill remainder with dry food if needed
-        // Fill remainder with dry food if needed
-    if (allocation.perishable_count < needs.perishable_count) {
-        int dry_possible = static_cast<int>(remaining_weight / Package::dry_weight);
-        int meals_still_needed = needs.perishable_count - allocation.perishable_count;
-        allocation.dry_count = std::min(dry_possible, meals_still_needed);
-    }
-    
-    return allocation;
-}
+                                             double weight_cap)
+{
+    PackageAllocation alloc{0, 0, 0};
 
+    long meals_needed = needs.perishable_count; // total meals still needed
+    long other_needed = needs.other_count;
+
+    /* other first */
+    long can_other = static_cast<long>(std::floor(weight_cap / Package::other_weight));
+    alloc.other_count = std::min<long>(other_needed, can_other);
+    double rem_w = weight_cap - alloc.other_count * Package::other_weight;
+
+    const double rho_d = Package::dry_value / Package::dry_weight;
+    const double rho_p = Package::perishable_value / Package::perishable_weight;
+    bool prefer_dry = rho_d >= rho_p;
+
+    if (prefer_dry) {
+        // Take dry packets first
+        long max_dry = static_cast<long>(std::floor(rem_w / Package::dry_weight));
+        long take_dry = std::min<long>(meals_needed, max_dry);
+        alloc.dry_count = take_dry;
+        rem_w -= take_dry * Package::dry_weight;
+        meals_needed -= take_dry;
+
+        // Then take perishable packets
+        if (meals_needed > 0 && rem_w > 0) {
+            long max_perishable = static_cast<long>(std::floor(rem_w / Package::perishable_weight));
+            long take_perishable = std::min<long>(meals_needed, max_perishable);
+            alloc.perishable_count = take_perishable;
+            rem_w -= take_perishable * Package::perishable_weight;
+            meals_needed -= take_perishable;
+        }
+    } else {
+        // Take perishable packets first
+        long max_perishable = static_cast<long>(std::floor(rem_w / Package::perishable_weight));
+        long take_perishable = std::min<long>(meals_needed, max_perishable);
+        alloc.perishable_count = take_perishable;
+        rem_w -= take_perishable * Package::perishable_weight;
+        meals_needed -= take_perishable;
+
+        // Then take dry packets
+        if (meals_needed > 0 && rem_w > 0) {
+            long max_dry = static_cast<long>(std::floor(rem_w / Package::dry_weight));
+            long take_dry = std::min<long>(meals_needed, max_dry);
+            alloc.dry_count = take_dry;
+            rem_w -= take_dry * Package::dry_weight;
+            meals_needed -= take_dry;
+        }
+    }
+    return alloc;
+}
 std::vector<int> plan_greedy_route(const Helicopter& helicopter, 
                                   const City& home_city,
                                   const std::vector<Village>& villages,
@@ -703,70 +590,57 @@ void optimize_single_trip(Solution& solution, ProblemInstance& problem,
     recalculate_trip_distance(trip, problem);
 }
 
-Solution generate_random_solution(ProblemInstance& problem, std::mt19937& gen) {
-    Solution solution;
-    
-    // Reset helicopters
-    for (auto& heli : problem.helicopters) {
-        heli.reset();
-    }
-    
-    // Randomly assign villages to helicopters
-    std::vector<int> village_order(problem.villages.size());
-    std::iota(village_order.begin(), village_order.end(), 0);
-    std::shuffle(village_order.begin(), village_order.end(), gen);
-    
-    std::uniform_int_distribution<> heli_dist(0, problem.helicopters.size() - 1);
-    
-    for (int village_idx : village_order) {
-        Village& village = problem.villages[village_idx];
-        if (village.is_fully_served()) continue;
-        
-        // Try random helicopters
-        std::vector<int> heli_order(problem.helicopters.size());
+Solution generate_random_solution(ProblemInstance& prob, std::mt19937& gen)
+{
+    Solution sol;
+    for (auto& h: prob.helicopters) h.reset();
+
+    std::vector<int> vill_idx(prob.villages.size());
+    std::iota(vill_idx.begin(), vill_idx.end(), 0);
+    std::shuffle(vill_idx.begin(), vill_idx.end(), gen);
+
+    for (int vid : vill_idx) {
+        Village& v = prob.villages[vid];
+        if (v.is_fully_served()) continue;
+
+        std::vector<int> heli_order(prob.helicopters.size());
         std::iota(heli_order.begin(), heli_order.end(), 0);
         std::shuffle(heli_order.begin(), heli_order.end(), gen);
-        
-        for (int h : heli_order) {
-            Helicopter& helicopter = problem.helicopters[h];
-            const City& home = problem.get_city(helicopter.home_city_id);
-            
-            double dist = home.distance_to(village) * 2;
-            if (helicopter.can_make_trip(dist, problem.max_distance)) {
-                // Create simple trip
-                Trip trip(helicopter.id + 1);
-                trip.fixed_cost = helicopter.fixed_cost;
-                trip.alpha = helicopter.alpha;
-                
-                // Simple package allocation
-                PackageAllocation needs = calculate_total_needs({village});
-                PackageAllocation alloc = allocate_packages_for_trip(
-                    needs, helicopter.weight_capacity
-                );
-                
-                trip.dry_packets = alloc.dry_count;
-                trip.perishable_packets = alloc.perishable_count;
-                trip.other_packets = alloc.other_count;
-                
-                Delivery del = calculate_delivery(village, alloc);
-                trip.add_delivery(village.id, del.dry_delivered,
-                                del.perishable_delivered, del.other_delivered);
-                
-                trip.distance_traveled = dist;
-                helicopter.add_trip_distance(dist);
-                
-                solution.add_trip(helicopter.id + 1, trip);
-                
-                village.deliver_packages(del.dry_delivered,
-                                       del.perishable_delivered,
-                                       del.other_delivered);
-                break;
-            }
+
+        for (int hidx : heli_order) {
+            Helicopter& h  = prob.helicopters[hidx];
+            const City& home = prob.get_city(h.home_city_id);
+
+            double d = 2*home.distance_to(v);
+            if (!h.can_make_trip(d, prob.max_distance)) continue;
+
+            Trip trip(h.id);                     //  ← no +1
+            trip.fixed_cost = h.fixed_cost;
+            trip.alpha      = h.alpha;
+
+            PackageAllocation needs = calculate_total_needs({v});
+            PackageAllocation alloc = allocate_packages_for_trip(needs,
+                                                                 h.weight_capacity);
+
+            trip.dry_packets        = alloc.dry_count;
+            trip.perishable_packets = alloc.perishable_count;
+            trip.other_packets      = alloc.other_count;
+            Delivery del = calculate_delivery(v, alloc);
+            trip.add_delivery(v.id, del.dry_delivered,
+                                   del.perishable_delivered,
+                                   del.other_delivered);
+            trip.distance_traveled = d;
+            h.add_trip_distance(d);
+
+            sol.add_trip(h.id, trip);            //  ← no +1
+            v.deliver_packages(del.dry_delivered,
+                               del.perishable_delivered,
+                               del.other_delivered);
+            break;
         }
     }
-    
-    solution.calculate_objective(problem.villages);
-    return solution;
+    sol.calculate_objective(prob.villages);
+    return sol;
 }
 
 // A* search implementation
